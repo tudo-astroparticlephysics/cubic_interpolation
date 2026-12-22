@@ -4,7 +4,10 @@
 #include "gtest/gtest.h"
 #include <array>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
+#include <functional>
 #include <random>
 #include <vector>
 
@@ -177,6 +180,54 @@ TEST(BicubicSplines, evaluate_cubic_polynom) {
 /*     EXPECT_NEAR(f[1], sp[1], std::abs(f[1]) * 1e-2); */
 /*   } */
 /* } */
+
+TEST(BicubicSplines, cell_cache_bit_identical) {
+  // evaluate() with the cell cache must give bit for bit the result of the
+  // original evaluation (cache switched off with
+  // CUBIC_INTERPOLATION_NO_CELL_CACHE), at random points, at and next to the
+  // nodes, outside the table, and for functions with large cancellation.
+  using func_t = std::function<double(double, double)>;
+  std::vector<func_t> funcs = {
+      [](double a, double b) { return std::exp(-a * 1e-3) * std::sin(3 * b) + std::log1p(a) * b * b; },
+      [](double a, double b) { return 1e8 + std::cos(a) * std::cos(b) * 1e-3; },
+      [](double a, double b) { return (a - b) * (a - b) * 1e12 - 1e12 * (a * a + b * b); },
+      [](double a, double b) { return std::abs(a - 2 * b) + 1e-300 * a; }};
+  auto make = [&](func_t const &f, size_t n, bool approx, bool cache) {
+    auto def = spline_def_t();
+    def.f = f;
+    def.approx_derivates = approx;
+    def.axis[0] = std::make_unique<cubic_splines::ExpAxis<double>>(1., 1e6, n);
+    def.axis[1] = std::make_unique<cubic_splines::LinAxis<double>>(-1., 1., n);
+    if (cache)
+      unsetenv("CUBIC_INTERPOLATION_NO_CELL_CACHE");
+    else
+      setenv("CUBIC_INTERPOLATION_NO_CELL_CACHE", "1", 1);
+    auto s = spline_t(def);
+    unsetenv("CUBIC_INTERPOLATION_NO_CELL_CACHE");
+    return s;
+  };
+  auto same = [](double a, double b) { return std::memcmp(&a, &b, sizeof a) == 0; };
+  std::mt19937_64 rng(42);
+  for (auto const &f : funcs)
+    for (size_t n : {3, 4, 17, 120})
+      for (bool approx : {true, false}) {
+        auto ref = make(f, n, approx, false);
+        auto fast = make(f, n, approx, true);
+        auto const top = static_cast<double>(n - 1);
+        std::vector<std::array<double, 2>> pts;
+        std::uniform_real_distribution<double> u(-0.5, top + 0.5);
+        for (int k = 0; k < 20000; ++k)
+          pts.push_back({u(rng), u(rng)});
+        for (size_t i = 0; i < n; ++i)
+          for (double x : {double(i), std::nextafter(double(i), -1.),
+                           std::nextafter(double(i), 1e9), i + 0.5})
+            pts.push_back({x, u(rng)}), pts.push_back({u(rng), x});
+        size_t bad = 0;
+        for (auto const &p : pts)
+          bad += !same(ref.evaluate(p[0], p[1]), fast.evaluate(p[0], p[1]));
+        EXPECT_EQ(bad, 0u) << "n=" << n << " approx=" << approx;
+      }
+}
 
 int main(int argc, char **argv) {
   ::testing::InitGoogleTest(&argc, argv);
