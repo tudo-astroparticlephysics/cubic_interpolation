@@ -6,10 +6,40 @@
 #include <boost/math/interpolators/cardinal_cubic_b_spline.hpp>
 #include <boost/serialization/access.hpp>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <type_traits>
 #include <vector>
 
 #include <chrono>
 #include <iostream>
+
+// Cell cache of BicubicSplines<double>::evaluate(): the cached evaluation must
+// repeat the floating-point operations of the original Eigen expression in
+// the same order. That order depends on Eigen's vector instructions, so the
+// cache is compiled in only for configurations verified bit for bit (Eigen
+// 3.4, default flags):
+//  - aarch64 (NEON): 2-double packets, fused multiply-adds;
+//  - x86_64 with SSE2 only: 2-double packets, separate multiply and add.
+// Elsewhere (e.g. AVX or FMA on x86_64, other architectures or Eigen
+// versions) evaluate() is unchanged.
+#if defined(EIGEN_VECTORIZE) && EIGEN_WORLD_VERSION == 3 && EIGEN_MAJOR_VERSION == 4
+#if defined(__aarch64__) && defined(EIGEN_VECTORIZE_NEON)
+#define CUBIC_SPLINES_CELL_CACHE 1
+#define CUBIC_SPLINES_MADD(a, b, c) std::fma(a, b, c)
+#elif defined(__x86_64__) && defined(EIGEN_VECTORIZE_SSE2) &&                 \
+    !defined(EIGEN_VECTORIZE_AVX) && !defined(__AVX__) && !defined(__FMA__)
+#define CUBIC_SPLINES_CELL_CACHE 1
+#define CUBIC_SPLINES_MADD(a, b, c) ((a) * (b) + (c))
+#endif
+#endif
+#ifndef CUBIC_SPLINES_CELL_CACHE
+#define CUBIC_SPLINES_CELL_CACHE 0
+#define CUBIC_SPLINES_MADD(a, b, c) ((a) * (b) + (c))
+#endif
 
 namespace cubic_splines {
 namespace detail {
@@ -43,6 +73,113 @@ template <typename T> struct BicubicSplines<T>::RuntimeData {
   MatrixX y, dydx1, dydx2, d2ydx1dx2;
   Matrix4 m =
       (Matrix4() << 1, 0, -3, 2, 0, 0, 3, -2, 0, 1, -2, 1, 0, 0, -1, 1).finished();
+
+  // m^T * temp * m of every cell (n0, n1), as in evaluate(); only with
+  // CUBIC_SPLINES_CELL_CACHE, for double and square tables of at most
+  // max_cells cells, nullptr otherwise. The cells are computed at the first
+  // evaluation. The environment variable CUBIC_INTERPOLATION_NO_CELL_CACHE
+  // switches the cache off (used by the tests to compare with the original).
+  static constexpr size_t max_cells = size_t(1) << 20; // 128 MiB of cells
+  struct CellCoef {
+    std::once_flag once;
+    std::vector<Matrix4, ::Eigen::aligned_allocator<Matrix4>> c;
+    bool identical = false; // set by the self-check in cells()
+  };
+  std::shared_ptr<CellCoef> cell_coef;
+
+  // c = m^T * (temp * m) with the arithmetic of evaluate(): temp * m is
+  // assigned by Eigen, the coefficients of m^T * (temp * m) are reductions
+  // over 2-double packets, (a0 b0 + a2 b2) + (a1 b1 + a3 b3)
+  Matrix4 cell_matrix(unsigned int n0, unsigned int n1) const {
+    auto temp = ::Eigen::Matrix<T, 4, 4>(4, 4);
+    temp.template block<2, 2>(0, 0) = y.block(n0, n1, 2, 2);
+    temp.template block<2, 2>(2, 0) = dydx1.block(n0, n1, 2, 2);
+    temp.template block<2, 2>(0, 2) = dydx2.block(n0, n1, 2, 2);
+    temp.template block<2, 2>(2, 2) = d2ydx1dx2.block(n0, n1, 2, 2);
+    Matrix4 p = temp * m;
+    Matrix4 c;
+    for (int i = 0; i < 4; ++i)
+      for (int k = 0; k < 4; ++k)
+        c(i, k) = CUBIC_SPLINES_MADD(m(0, i), p(0, k), m(2, i) * p(2, k)) +
+                  CUBIC_SPLINES_MADD(m(1, i), p(1, k), m(3, i) * p(3, k));
+    return c;
+  }
+
+  void prepare_cell_coef() {
+    cell_coef = nullptr;
+    if (!CUBIC_SPLINES_CELL_CACHE || !std::is_same<T, double>::value ||
+        y.rows() != y.cols() || y.rows() < 2)
+      return;
+    auto const n = static_cast<size_t>(y.rows()) - 1u;
+    if (n * n > max_cells || std::getenv("CUBIC_INTERPOLATION_NO_CELL_CACHE"))
+      return;
+    cell_coef = std::make_shared<CellCoef>();
+  }
+
+  // original evaluation (Eigen expression)
+  T evaluate_original(T x0, T x1, unsigned int n0, unsigned int n1) const {
+    auto temp = ::Eigen::Matrix<T, 4, 4>(4, 4);
+    temp.template block<2, 2>(0, 0) = y.block(n0, n1, 2, 2);
+    temp.template block<2, 2>(2, 0) = dydx1.block(n0, n1, 2, 2);
+    temp.template block<2, 2>(0, 2) = dydx2.block(n0, n1, 2, 2);
+    temp.template block<2, 2>(2, 2) = d2ydx1dx2.block(n0, n1, 2, 2);
+    auto v1 = detail::exponent_vector(x0 - n0);
+    auto v2 = detail::exponent_vector(x1 - n1);
+    return v1.dot((m.transpose() * (temp * m)) * v2);
+  }
+
+  // evaluation with the precomputed cell matrix c: (c * v2)(i) and the dot
+  // product with v1 are reductions over 2-double packets as in Eigen
+  static T evaluate_cell(Matrix4 const &c, T x0, T x1, unsigned int n0,
+                         unsigned int n1) {
+    auto v1 = detail::exponent_vector(x0 - n0);
+    auto v2 = detail::exponent_vector(x1 - n1);
+    T w[4];
+    for (int i = 0; i < 4; ++i)
+      w[i] = CUBIC_SPLINES_MADD(c(i, 0), v2(0), c(i, 2) * v2(2)) +
+             CUBIC_SPLINES_MADD(c(i, 1), v2(1), c(i, 3) * v2(3));
+    return CUBIC_SPLINES_MADD(v1(0), w[0], v1(2) * w[2]) +
+           CUBIC_SPLINES_MADD(v1(1), w[1], v1(3) * w[3]);
+  }
+
+  // cell matrices, computed at the first call; nullptr if they cannot be
+  // allocated or if the self-check finds a result that differs in any bit
+  // from evaluate_original(): then the original is used. The self-check (a
+  // few points per cell) is a safety net only: equality is established by
+  // the compile-time selection above and by the tests.
+  Matrix4 const *cells() const {
+    std::call_once(cell_coef->once, [this]() {
+      auto n = static_cast<unsigned int>(y.rows()) - 1u;
+      try {
+        cell_coef->c.resize(static_cast<size_t>(n) * n);
+      } catch (std::bad_alloc const &) {
+        cell_coef->identical = false;
+        return;
+      }
+      T const frac[4][2] = {
+          {T(0.37), T(0.61)}, {T(0), T(0.999)}, {T(0.999), T(0)}, {T(0.5), T(0.25)}};
+      bool identical = true;
+      for (auto n0 = 0u; n0 < n && identical; ++n0)
+        for (auto n1 = 0u; n1 < n && identical; ++n1) {
+          auto const &c = cell_coef->c[static_cast<size_t>(n0) * n + n1] =
+              cell_matrix(n0, n1);
+          for (auto const &f : frac) {
+            T const x0 = n0 + f[0], x1 = n1 + f[1];
+            T const a = evaluate_cell(c, x0, x1, n0, n1);
+            T const b = evaluate_original(x0, x1, n0, n1);
+            identical = identical && std::memcmp(&a, &b, sizeof(T)) == 0;
+          }
+        }
+      cell_coef->identical = identical;
+      if (!identical) {
+        std::cerr << "cubic_splines::BicubicSplines: precomputed cells differ "
+                     "from the original evaluation; using the original.\n";
+        cell_coef->c.clear();
+        cell_coef->c.shrink_to_fit();
+      }
+    });
+    return cell_coef->identical ? cell_coef->c.data() : nullptr;
+  }
 
   RuntimeData() = default;
 
@@ -109,7 +246,9 @@ BicubicSplines<T>::RuntimeData::to_storage_data() const {
 
 template <typename T>
 BicubicSplines<T>::BicubicSplines(BicubicSplines::RuntimeData _data)
-    : data(::std::make_unique<BicubicSplines::RuntimeData>(_data)) {}
+    : data(::std::make_unique<BicubicSplines::RuntimeData>(_data)) {
+  data->prepare_cell_coef();
+}
 
 template <typename T>
 BicubicSplines<T>::BicubicSplines(Definition const &def, std::string path,
@@ -257,19 +396,18 @@ BicubicSplines<T>::BicubicSplines(Definition const &def)
         data->d2ydx1dx2(n1, n2) = _double_prime(def, func, n1, n2);
     }
   }
+  data->prepare_cell_coef();
 }
 
 template <typename T> T BicubicSplines<T>::evaluate(T x0, T x1) const {
   auto n0 = detail::calculate_node(x0, data->y.cols());
   auto n1 = detail::calculate_node(x1, data->y.rows());
-  auto temp = ::Eigen::Matrix<T, 4, 4>(4, 4);
-  temp.template block<2, 2>(0, 0) = data->y.block(n0, n1, 2, 2);
-  temp.template block<2, 2>(2, 0) = data->dydx1.block(n0, n1, 2, 2);
-  temp.template block<2, 2>(0, 2) = data->dydx2.block(n0, n1, 2, 2);
-  temp.template block<2, 2>(2, 2) = data->d2ydx1dx2.block(n0, n1, 2, 2);
-  auto v1 = detail::exponent_vector(x0 - n0);
-  auto v2 = detail::exponent_vector(x1 - n1);
-  return v1.dot((data->m.transpose() * (temp * data->m)) * v2);
+  if (data->cell_coef) {
+    if (auto const *c = data->cells())
+      return RuntimeData::evaluate_cell(
+          c[static_cast<size_t>(n0) * (data->y.rows() - 1) + n1], x0, x1, n0, n1);
+  }
+  return data->evaluate_original(x0, x1, n0, n1);
 }
 
 template <typename T> std::array<T, 2> BicubicSplines<T>::prime(T x0, T x1) const {
